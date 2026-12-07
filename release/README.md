@@ -6,10 +6,12 @@ publishes a GitHub Release with automatically generated release notes. For examp
 version `1.2.3` produces tag `v1.2.3`. The action does not bump versions or publish
 to npm; update the package version in the PR before merging.
 
-The action verifies the PR's merged state and default branch through GitHub's API.
+The action verifies the default branch through GitHub's API. For pull request
+events, it also verifies that the PR was merged.
 It rejects merge commits with multiple parents and requires a stable semantic
-version. Configure the caller repository to allow squash merging only: a
-single-parent commit cannot distinguish squash merging from rebasing.
+version. For push-triggered releases, require PRs and allow only squash merging
+on the default branch. A single-parent commit can also come from a direct push
+or a rebase.
 
 Rerunning the workflow reuses a matching tag and published release. If a previous
 attempt created the tag but failed to publish the release, the rerun completes
@@ -26,19 +28,17 @@ in the branch filter if the caller uses another default branch.
 name: Release
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 jobs:
   release:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: read
+      actions: write
     concurrency:
-      group: release-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: release-${{ github.repository }}-${{ github.sha }}
       cancel-in-progress: false
     timeout-minutes: 15
     steps:
@@ -47,22 +47,32 @@ jobs:
         with:
           node-version: '26.x'
       - name: Tag and release
+        id: release
         uses: checkdigit/github-actions/release@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Dispatch release publishing
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: gh workflow run publish.yml --ref "$RELEASE_TAG"
 ```
 
-The workflow uses `pull_request_target: closed` so merged fork PRs can also be
-released with a write-capable token. It runs only after merging and does not check
-out or execute the PR's head branch. The action reads the manifest through the API,
-so caller checkout, dependency installation, and registry credentials are not needed.
+GitHub triggers this workflow when a squash merge adds a commit to the default
+branch, including merges from forks. The action reads the manifest through the
+API, so it can run without checking out the repository.
 
-Concurrency is scoped to the PR so separate squash merges each produce a release.
+Concurrency is scoped to the pushed commit. The built-in `GITHUB_TOKEN` needs
+`contents: write` to create the tag and release, and `actions: write` to dispatch
+the publishing workflow. Callers using the existing closed PR triggers also need
+`pull-requests: read`.
 
-The built-in `GITHUB_TOKEN` needs `contents: write` and `pull-requests: read`.
-Events created using `GITHUB_TOKEN` do not trigger other ordinary tag/release
-workflows. Put any subsequent publishing step in this workflow if it must run
-after the release.
+Since tag and release events created by `GITHUB_TOKEN` do not trigger other
+workflows, the example explicitly runs `publish.yml` on the new tag when the
+release action returns one. Configure `publish.yml` with a `workflow_dispatch`
+trigger on the default branch and include that workflow in the tagged commit.
 
 ## Outputs
 

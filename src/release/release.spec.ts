@@ -16,6 +16,8 @@ const outputs = new Map<string, string>();
 const originalToken = process.env['GITHUB_TOKEN'];
 const event = {
   eventName: 'pull_request_target',
+  ref: 'refs/heads/main',
+  sha,
   payload: {
     action: 'closed',
     pull_request: { number: 12, merged: true },
@@ -85,6 +87,7 @@ afterEach(() => {
   nock.cleanAll();
   outputs.clear();
   event.eventName = 'pull_request_target';
+  event.ref = 'refs/heads/main';
   event.payload.action = 'closed';
   event.payload.pull_request.merged = true;
   if (originalToken === undefined) {
@@ -243,11 +246,17 @@ describe('release a merged pull request', () => {
   });
 
   it('rejects unrelated events and PR activity other than closing', async () => {
-    event.eventName = 'push';
-    await assert.rejects(main(), /requires a closed pull request event/u);
+    event.eventName = 'workflow_dispatch';
+    await assert.rejects(
+      main(),
+      /requires a push or closed pull request event/u,
+    );
     event.eventName = 'pull_request';
     event.payload.action = 'opened';
-    await assert.rejects(main(), /requires a closed pull request event/u);
+    await assert.rejects(
+      main(),
+      /requires a push or closed pull request event/u,
+    );
   });
 
   it('ignores an unmerged close without requiring credentials', async () => {
@@ -273,6 +282,37 @@ describe('release a merged pull request', () => {
       assert.ok(calls.isDone());
       assert.equal(outputs.get('release-url'), url);
     }
+  });
+
+  it('tags the pushed commit and publishes a release', async () => {
+    event.eventName = 'push';
+    const calls = createRelease(
+      readManifest(
+        nock('https://api.github.com')
+          .get(ROOT)
+          .reply(200, { default_branch: 'main' })
+          .get(`${ROOT}/commits/${sha}`)
+          .reply(200, { sha, parents: [{}] }),
+      )
+        .get(`${ROOT}/git/ref/tags%2F${tag}`)
+        .reply(404, { message: 'Not Found' })
+        .post(`${ROOT}/git/refs`, { ref: `refs/tags/${tag}`, sha })
+        .reply(201, {}),
+    );
+    await main();
+    assert.ok(calls.isDone());
+    assert.equal(outputs.get('tag'), tag);
+  });
+
+  it('ignores a push outside the default branch', async () => {
+    event.eventName = 'push';
+    event.ref = 'refs/heads/topic';
+    const calls = nock('https://api.github.com')
+      .get(ROOT)
+      .reply(200, { default_branch: 'main' });
+    await main();
+    assert.ok(calls.isDone());
+    assert.equal(outputs.size, 0);
   });
 });
 
