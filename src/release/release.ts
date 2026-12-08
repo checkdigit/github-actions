@@ -73,28 +73,11 @@ async function ensureRelease(
   return data.html_url;
 }
 
-export async function releasePullRequest(
+async function releaseCommit(
   api: Octokit,
   repo: Repo,
-  number: number,
+  sha: string,
 ): Promise<void> {
-  const { data: pull } = await api.rest.pulls.get({
-    ...repo,
-    pull_number: number,
-  });
-  if (!pull.merged) {
-    info('Ignoring a pull request that was not merged.');
-    return;
-  }
-  const { data: metadata } = await api.rest.repos.get({ ...repo });
-  if (pull.base.ref !== metadata.default_branch) {
-    info('Ignoring a pull request merged outside the default branch.');
-    return;
-  }
-  const sha = pull.merge_commit_sha;
-  if (sha === null) {
-    throw new Error('The merged pull request has no merge commit SHA.');
-  }
   const { data: commit } = await api.rest.repos.getCommit({
     ...repo,
     ref: sha,
@@ -133,12 +116,60 @@ export async function releasePullRequest(
   info(`Released ${tag}: ${url}`);
 }
 
+export async function releasePullRequest(
+  api: Octokit,
+  repo: Repo,
+  number: number,
+): Promise<void> {
+  const { data: pull } = await api.rest.pulls.get({
+    ...repo,
+    pull_number: number,
+  });
+  if (!pull.merged) {
+    info('Ignoring a pull request that was not merged.');
+    return;
+  }
+  const { data: metadata } = await api.rest.repos.get({ ...repo });
+  if (pull.base.ref !== metadata.default_branch) {
+    info('Ignoring a pull request merged outside the default branch.');
+    return;
+  }
+  const sha = pull.merge_commit_sha;
+  if (sha === null) {
+    throw new Error('The merged pull request has no merge commit SHA.');
+  }
+  await releaseCommit(api, repo, sha);
+}
+
+function authenticatedApi(): Octokit {
+  // eslint-disable-next-line n/no-process-env -- Match the existing action authentication convention.
+  const token = process.env['GITHUB_TOKEN'];
+  if (token === undefined || token === '') {
+    throw new Error('incorrect action configuration: GITHUB_TOKEN is not set');
+  }
+  return new Octokit({ auth: token });
+}
+
 export default async function main(): Promise<void> {
+  if (context.eventName === 'push') {
+    const api = authenticatedApi();
+    const repo = context.repo;
+    const { data: metadata } = await api.rest.repos.get(repo);
+    if (context.ref !== `refs/heads/${metadata.default_branch}`) {
+      info('Ignoring a push outside the default branch.');
+      return;
+    }
+    await releaseCommit(api, repo, context.sha);
+    return;
+  }
+
   if (
     !['pull_request', 'pull_request_target'].includes(context.eventName) ||
     context.payload.action !== 'closed'
   ) {
-    throw new Error('This action requires a closed pull request event.');
+    throw new Error(
+      'This action requires a push or closed pull request event.',
+    );
   }
   const pull = context.payload.pull_request as
     { merged?: boolean; number: number } | undefined;
@@ -146,16 +177,7 @@ export default async function main(): Promise<void> {
     info('Ignoring a pull request that was not merged.');
     return;
   }
-  // eslint-disable-next-line n/no-process-env -- Match the existing action authentication convention.
-  const token = process.env['GITHUB_TOKEN'];
-  if (token === undefined || token === '') {
-    throw new Error('incorrect action configuration: GITHUB_TOKEN is not set');
-  }
-  await releasePullRequest(
-    new Octokit({ auth: token }),
-    context.repo,
-    pull.number,
-  );
+  await releasePullRequest(authenticatedApi(), context.repo, pull.number);
 }
 
 /* eslint-enable camelcase */
